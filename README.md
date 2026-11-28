@@ -13,6 +13,10 @@
 
 *Kernel-enforced isolation for autonomous coding agents (Claude Code, Cursor, OpenHands, Devin, Gemini CLI). Zero containers. Scoped process subtree confinement. Low single-digit microsecond interception overhead.*
 
+<br/>
+
+> **Status**: Feature-complete for v0.2.0. Exploring external security review; reproduction scripts and issue reports welcome.
+
 ---
 
 ![KernelEye Demo](assets/demo.gif)
@@ -151,6 +155,24 @@ A security boundary is only as strong as its honest threat model. Below is an ev
 ### 3. File Matching Semantics (Basename vs. Path Traversal)
 * `lsm/file_open` extracts the terminal dentry basename (`dentry->d_name.name`) via BPF CO-RE and verifies it against `BLOCKED_FILES`.
 * **Trade-Off**: Basename matching prevents directory traversal tricks (`../../.env`), symlink aliasing, and hardlink pivots. However, it does not match filename extensions (`.env.bak`). For directory boundaries and full path containment, use `--workspace <DIR>` which strictly enforces write isolation via 64-bit `InodeKey` verification (`WORKSPACE_INODES`).
+* **Ancestor Walk Depth Bound**: Dynamic build artifact auto-learning uses a bounded 16-level iterative walk up `d_parent`. Build tools generating outputs deeper than 16 directories from a known workspace node must create intermediate directories with `mkdir` (which triggers `lsm/inode_mkdir`) to ensure parent inode inheritance.
+
+### 4. Independent Verification & Review Status
+* **Third-Party Audit Notice**: This trust model and codebase have not yet been independently audited by a third party.
+* **Open Invitation**: If you are a Linux kernel or eBPF security researcher and want to test or break these boundaries (lineage desync, map race conditions, or sandbox bypasses), reproduction scripts and adversarial PRs are actively welcome—open an issue or submit a test to `tests/evasion/`.
+
+---
+
+## Linux Kernel Version Compatibility Matrix
+
+| Kernel Series | BPF LSM Support | io_uring Isolation | AF_UNIX Hooks | Confinement Status | Platform Context |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| **< 5.8** | ❌ No | ❌ No | ❌ No | **Unsupported** | Lacks `CONFIG_BPF_LSM=y` (introduced in Linux 5.7). |
+| **5.10 LTS** | ⚠️ Partial | ⚠️ Limited | ⚠️ Partial | **Deprecated** | Early BPF LSM; requires manual `lsm=bpf` kernel boot parameter. |
+| **5.15 LTS** | ✅ Full | ✅ Full | ✅ Full | **Supported** | Standard Ubuntu 20.04/22.04 LTS kernel; cgroup v2 & io-wq tracking active. |
+| **6.1 LTS** | ✅ Full | ✅ Full | ✅ Full | **Supported (Recommended)** | Debian 12 / Enterprise LTS; stable BTF CO-RE layout. |
+| **6.6 LTS** | ✅ Full | ✅ Full | ✅ Full | **Supported (Recommended)** | Long-Term Support kernel; stable across all 13 LSM attach points. |
+| **6.8+ / 6.11** | ✅ Full | ✅ Full | ✅ Full | **Tested / Default** | Ubuntu 24.04+ default kernel; full ephemeral cgroup v2 & InodeKey isolation. |
 
 ---
 

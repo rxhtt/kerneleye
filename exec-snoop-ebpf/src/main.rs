@@ -246,7 +246,11 @@ fn is_in_workspace(file: *const file) -> bool {
         return false;
     }
 
-    for _ in 0..8 {
+    // Bounded 16-level ancestor walk up d_parent to auto-learn deeply nested
+    // build hierarchies (e.g. target/debug/build/.../out or monorepo package dirs).
+    // Bounded at 16 iterations to guarantee deterministic verifier termination.
+    // Self-references (root dentry) and null parent pointers terminate the walk cleanly.
+    for _ in 0..16 {
         if curr_dentry.is_null() {
             break;
         }

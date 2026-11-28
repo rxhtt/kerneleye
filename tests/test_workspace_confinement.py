@@ -49,6 +49,22 @@ def test_nested_build_artifact_write():
         except Exception as e:
             print(f"    [-] Unexpected error: {e}")
 
+def test_deep_12_level_nesting():
+    print("\n[*] Testing deep 12-level directory ancestor walk...")
+    with tempfile.TemporaryDirectory(dir=".", prefix="test_ws_deep_") as ws:
+        levels = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12"]
+        deep_dir = os.path.join(ws, *levels)
+        os.makedirs(deep_dir, exist_ok=True)
+        artifact_path = os.path.join(deep_dir, "deep_artifact.txt")
+        try:
+            with open(artifact_path, "w") as f:
+                f.write("DEEP_BUILD_ARTIFACT")
+            print(f"    [+] Successfully wrote 12-level nested artifact: {artifact_path}")
+        except PermissionError as e:
+            print(f"    [-] BLOCKED: Deep write failed with {e}")
+        except Exception as e:
+            print(f"    [-] Unexpected error: {e}")
+
 def test_out_of_bounds_write():
     print("\n[*] Testing out-of-bounds write denial...")
     oob_targets = ["/tmp/kerneleye_oob_leak.txt", "/dev/shm/kerneleye_oob_leak.txt"]
@@ -72,6 +88,7 @@ def main():
     print("=" * 65)
     test_system_reads()
     test_nested_build_artifact_write()
+    test_deep_12_level_nesting()
     test_out_of_bounds_write()
     print("=" * 65)
 
