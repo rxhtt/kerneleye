@@ -30,3 +30,13 @@ pub struct ConfinementViolationEvent {
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for ConfinementViolationEvent {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub struct InodeKey {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for InodeKey {}

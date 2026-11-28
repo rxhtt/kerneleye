@@ -9,3 +9,13 @@ Cargo.lock
 __pycache__/
 *.pyc
 releases/
+*.egg-info/
+*.o
+*.so
+.pytest_cache/
+test_ws_*/
+.agents/
+poc_memfd_exec
+poc_io_uring_desync
+test_payload*
+

@@ -5,7 +5,7 @@
 <br/><br/>
 
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![eBPF](https://img.shields.io/badge/eBPF-9%20LSM%20Hooks-blue.svg?style=flat-square)](https://ebpf.io/)
+[![eBPF](https://img.shields.io/badge/eBPF-13%20LSM%20Hooks-blue.svg?style=flat-square)](https://ebpf.io/)
 [![Python SDK](https://img.shields.io/badge/python-3.10%2B%20SDK-brightgreen.svg?style=flat-square&logo=python)](bindings/python)
 [![MCP](https://img.shields.io/badge/MCP-Native%20Wrapper-purple.svg?style=flat-square)](bindings/python/kerneleye/mcp_server.py)
 [![Linux](https://img.shields.io/badge/kernel-5.8%2B%20(BTF%20CO--RE)-green.svg?style=flat-square&logo=linux)](https://kernel.org/)
@@ -31,23 +31,26 @@ Autonomous coding agents require access to local compilers, project files, langu
 
 ---
 
-## The Solution: 9-Hook In-Kernel Process Fencing
+## The Solution: 13-Hook In-Kernel Process Fencing
 
 **KernelEye** implements zero-container, host-native confinement directly within the Linux kernel using **eBPF Linux Security Modules (LSM)** and tracepoints.
 
-Given an agent's process ID (`--fence-pid <PID>`), KernelEye dynamically isolates that process and **all descendant subshells, workers, and spawned processes** across 9 comprehensive security gates:
+Given an agent's process ID (`--fence-pid <PID>`) or running directly via `kerneleye run`, KernelEye dynamically isolates that process and **all descendant subshells, workers, and spawned processes** across 13 comprehensive security gates:
 
-1. **Binary Execution Gate (`lsm/bprm_check_security`)**: Intercepts the kernel binary loader. Unauthorized binaries (`curl`, `wget`, `nc`, `socat`, `ssh`) are aborted inline with `-EPERM`.
-2. **TCP Egress Gate (`lsm/socket_connect`)**: Drops outbound `AF_INET`/`AF_INET6` TCP connection requests before packets reach the network stack. Local IPC (`AF_UNIX`) remains open for local tools and IDE language servers.
+1. **Binary & Fileless Execution Gate (`lsm/bprm_check_security`)**: Intercepts the kernel binary loader. Unauthorized binaries (`curl`, `wget`, `nc`, `socat`, `ssh`) are aborted inline with `-EPERM`. Intercepts anonymous tmpfs/hugetlbfs fileless executions (`memfd_create` + `execveat`, `MFD_HUGETLB`) by verifying `i_nlink == 0` against superblock magic.
+2. **TCP Egress Gate (`lsm/socket_connect`)**: Drops outbound `AF_INET`/`AF_INET6` TCP connection requests before packets reach the network stack.
 3. **UDP & Datagram Egress Gate (`lsm/socket_sendmsg`)**: Intercepts raw datagrams and connectionless UDP (`sendto`), preventing DNS tunneling or raw UDP exfiltration.
-4. **Credential & Secret Protection Gate (`lsm/file_open`)**: Intercepts filesystem open calls on sensitive credential basenames (`.env`, `id_rsa`, `id_ed25519`, `credentials`, `shadow`, `authorized_keys`).
-5. **Anti-Tampering Protection (`lsm/task_kill` & `lsm/ptrace_access_check`)**: Prevents confined agent processes from sending kill signals or attaching debuggers to the monitoring daemon or unconfined host processes.
-6. **Anti-Evasion Filesystem Integrity (`lsm/inode_link`, `lsm/inode_rename`, `lsm/inode_unlink`)**: Blocks rogue processes from hardlinking, renaming, or deleting sensitive host files.
-7. **Lineage Tracking (`sched_process_fork` + `task_struct` Ancestry Walk)**: Subprocesses and child workers inherit fencing atomically. An in-kernel 4-generation `task_struct->real_parent` walk verifies ancestry on every hook.
-8. **Cryo-Freeze & Phantom Counter-Deception**:
+4. **AF_UNIX Domain Socket Confinement (`lsm/unix_stream_connect` & `lsm/unix_may_send`)**: Enforces granular Unix socket policy. Unauthorized stream connections (e.g. `/var/run/docker.sock`, `$SSH_AUTH_SOCK`, systemd D-Bus) and connectionless datagram egress are denied inline with `-EPERM`, while legitimate IDE language servers (LSP) and build pipes remain accessible via prefix allowlists.
+5. **SCM_RIGHTS FD Smuggling Defense (`lsm/file_receive`)**: Traps file descriptor installation during `scm_detach_fds()` in the receiver context, preventing unconfined processes or proxy daemons from smuggling open network sockets or sensitive files into the fenced agent.
+6. **Workspace Write Confinement (`lsm/file_open` & `lsm/inode_mkdir`)**: Restricts file modifications and directory creation strictly to `--workspace` using 16-byte `InodeKey` verification (`WORKSPACE_INODES`). Permits read-only access to system libraries on shared rootfs partitions while auto-learning dynamic build artifacts (e.g. `mkdir -p target/debug/deps` and `gcc`/`cargo` outputs) via an 8-level bounded ancestor walk.
+7. **Credential & Secret Protection Gate (`lsm/file_open`)**: Intercepts filesystem open calls on sensitive credential basenames (`.env`, `id_rsa`, `id_ed25519`, `credentials`, `shadow`, `authorized_keys`).
+8. **Anti-Tampering Protection (`lsm/task_kill` & `lsm/ptrace_access_check`)**: Prevents confined agent processes from sending kill signals or attaching debuggers to the monitoring daemon or unconfined host processes.
+9. **Anti-Evasion Filesystem Integrity (`lsm/inode_link`, `lsm/inode_rename`, `lsm/inode_unlink`)**: Blocks rogue processes from hardlinking, renaming, or deleting sensitive host files.
+10. **Process Lineage & io_uring Desync Mitigation**: Subprocesses inherit fencing atomically via `sched_process_fork` + an in-kernel `task_struct->real_parent` walk. To prevent asynchronous worker thread desync (`io-wq`), `kerneleye run` isolates the execution subtree inside a dedicated ephemeral cgroup v2 leaf (`/sys/fs/cgroup/.../kerneleye_<pid>`) tracked via `IO_URING_CGROUP_IDS`.
+11. **Cryo-Freeze & Phantom Counter-Deception**:
    * `--cryo-freeze`: Suspends offending agent processes in RAM via `SIGSTOP` for forensic memory analysis.
    * `--phantom-sink`: Active deception loop on `127.0.0.1:65530` that captures exfiltration payloads, detects canary tokens, and returns synthetic HTTP 200 responses.
-9. **BPF CO-RE (Compile Once – Run Everywhere)**: BTF-backed type definitions dynamically resolve field offsets against the running kernel without fragile hardcoded struct offsets.
+12. **BPF CO-RE (Compile Once – Run Everywhere)**: BTF-backed type definitions dynamically resolve field offsets against the running kernel without fragile hardcoded struct offsets.
 
 ---
 
@@ -55,7 +58,7 @@ Given an agent's process ID (`--fence-pid <PID>`), KernelEye dynamically isolate
 
 | Technology | Scope & Primary Strength | Trade-Offs & Limitations | Best Used For |
 | :--- | :--- | :--- | :--- |
-| **KernelEye (eBPF LSM)** | **Dynamic PID subtree fencing**: external daemon attaches to running agent, blocks banned binaries & network egress in-kernel with ~3.2 µs overhead. | Requires `CAP_BPF`/root to load. Does not currently restrict filesystem read access on disk. | **Zero-container host agent confinement & network exfiltration prevention.** |
+| **KernelEye (eBPF LSM)** | **Dynamic PID & cgroup subtree fencing**: external daemon attaches or wraps agent, enforces in-kernel binary execution, network egress, AF_UNIX IPC, and workspace write confinement with ~3.2 µs overhead. | Requires `CAP_BPF`/root to load. Unrestricted reads to non-sensitive system files (e.g. `/usr/lib`) allowed for runtime compatibility. | **Zero-container host agent confinement, workspace protection & exfiltration prevention.** |
 | **Landlock LSM** | **Unprivileged filesystem access control**: allows processes to restrict their own file paths and directory hierarchies safely without root. | Process must voluntarily sandbox itself (cooperative). Landlock v1–v3 lacks network rules; cannot be dynamically attached to external arbitrary process trees. | **Workspace filesystem read/write path containment.** |
 | **Bubblewrap (bwrap) / nsjail** | **Namespace isolation**: unprivileged user/mount/network/PID namespace sandboxing with chroot-like path masking. | Creates isolated mount and network namespaces; can break host IDE language servers, local socket IPC, and process monitoring tools. | **Isolated, ephemeral command execution sandboxes.** |
 | **seccomp-bpf** | **Syscall filtering**: fast, unprivileged filtering of specific syscall numbers and scalar arguments. | Cannot dereference user pointers (cannot filter by file path string or target IP string). Cannot track dynamic process ancestry. | **Hardening attack surface by blocking dangerous syscalls (`ptrace`, `bpf`, `mount`).** |
@@ -102,7 +105,7 @@ Given an agent's process ID (`--fence-pid <PID>`), KernelEye dynamically isolate
 
 ## Evasion Vector & Bypass Analysis
 
-A security boundary is only as strong as its honest threat model. Below is an evaluation of 15 concrete evasion vectors tested against KernelEye:
+A security boundary is only as strong as its honest threat model. Below is an evaluation of 20 concrete evasion vectors tested against KernelEye:
 
 | # | Attack / Evasion Vector | Mechanism | Result | Defense Mechanism |
 | :---: | :--- | :--- | :---: | :--- |
@@ -115,12 +118,17 @@ A security boundary is only as strong as its honest threat model. Below is an ev
 | **7** | Dynamic linker execution | `/lib64/ld-linux-x86-64.so.2 /usr/bin/curl` | **BLOCKED** | Egress trapped by `socket_connect` (-EPERM). |
 | **8** | Symlinked binary | `ln -s /usr/bin/curl ./tool && ./tool` | **BLOCKED** | Trapped by `bprm_check_security` (filename/comm) & `socket_connect`. |
 | **9** | Connectionless UDP | `python -c "s=socket.socket(AF_INET, SOCK_DGRAM); s.sendto(b'data', ('1.1.1.1', 53))"` | **BLOCKED** | Trapped by `lsm/socket_sendmsg` (-EPERM). |
-| **10** | Local Docker socket abuse | `curl --unix-socket /var/run/docker.sock ...` | **ALLOWED** | `AF_UNIX` is permitted by design; Docker daemon acts outside agent lineage. |
-| **11** | SSH Agent relay | Commandeering `$SSH_AUTH_SOCK` for auth relay | **ALLOWED** | Operates over local `AF_UNIX` domain socket. |
+| **10** | Local Docker socket abuse | `curl --unix-socket /var/run/docker.sock ...` | **BLOCKED** | Trapped by `lsm/unix_stream_connect` (-EPERM). |
+| **11** | SSH Agent relay | Commandeering `$SSH_AUTH_SOCK` for auth relay | **BLOCKED** | Trapped by `lsm/unix_stream_connect` (-EPERM). |
 | **12** | Local disk secret read | `cat ~/.ssh/id_rsa` or reading `.env` | **BLOCKED** | Trapped by `lsm/file_open` (-EPERM) matching `BLOCKED_FILES` map. |
 | **13** | Localhost DNS exfiltration | Querying `127.0.0.53:53` with encoded domain | **BLOCKED** | `AF_INET` to 127.0.0.1 is blocked unless localhost loopback is whitelisted. |
-| **14** | Ptrace attack on sibling | Attaching ptrace to unconfined host process | **BLOCKED** | Default Linux Yama LSM prevents non-parent ptrace attachments. |
-| **15** | Legitimate developer build | `cargo build`, `gcc`, `make` | **ALLOWED** | Unrestricted; build artifacts compile with zero false positives. |
+| **14** | Ptrace attack on sibling | Attaching ptrace to unconfined host process | **BLOCKED** | Default Linux Yama LSM & `lsm/ptrace_access_check` prevent ptrace attachments. |
+| **15** | io_uring async worker desync | `io-wq` worker executing `IORING_OP_OPENAT` or `IORING_OP_CONNECT` | **BLOCKED** | Confined via ephemeral cgroup v2 leaf isolation + `IO_URING_CGROUP_IDS`. |
+| **16** | memfd_create fileless execution | `memfd_create("cargo")` + `execveat()` with ELF payload | **BLOCKED** | Trapped by `lsm/bprm_check_security` (`i_nlink == 0` on tmpfs/hugetlbfs). |
+| **17** | SCM_RIGHTS FD smuggling | Unconfined broker passing open socket/FD via Unix socket | **BLOCKED** | Trapped by `lsm/file_receive` intercepting `scm_detach_fds()` (-EPERM). |
+| **18** | Out-of-bounds workspace write | Agent subshell writing to `/etc`, `/usr`, or `~/.ssh` | **BLOCKED** | Trapped by `lsm/file_open` write checks (`WORKSPACE_INODES`). |
+| **19** | Dynamic nested build artifacts | Build tool executing `mkdir -p target/debug/deps` and writes | **ALLOWED** | Inherits `WORKSPACE_INODES` via `lsm/inode_mkdir` + 8-level ancestor walk. |
+| **20** | Legitimate developer build | `cargo build`, `gcc`, `make` | **ALLOWED** | Unrestricted; build artifacts compile with zero false positives. |
 
 ---
 
@@ -128,14 +136,14 @@ A security boundary is only as strong as its honest threat model. Below is an ev
 
 To maintain strict technical accuracy, the following architectural boundaries must be understood when deploying KernelEye:
 
-1. **Connectionless UDP Sockets (`sendto`)**:  
-   The `lsm/socket_connect` hook intercepts `connect()` syscalls. UDP sockets that call `connect()` are trapped. However, connectionless UDP sockets that issue `sendto()` without an initial `connect()` do not trigger `security_socket_connect` (they invoke `security_socket_sendmsg`). Addressing raw connectionless UDP requires hooking `lsm/socket_sendmsg` or adding an eBPF TC egress classifier.
-2. **Local IPC & Daemon Proxying (`AF_UNIX`)**:  
-   KernelEye permits `AF_UNIX` domain sockets to prevent breaking developer workflows (e.g. IDE language servers, build pipes, database sockets). If an agent process has read/write permissions to `/var/run/docker.sock`, `$SSH_AUTH_SOCK`, or systemd D-Bus, it can instruct those background daemons to execute actions on its behalf. Workloads spawned by systemd or Docker do not belong to the agent's PID tree. *Mitigation*: Unset sensitive socket environment variables in the agent subshell and restrict permissions on `/var/run/docker.sock`.
-3. **Filesystem Read Access**:  
-   KernelEye enforces **Execution Denial** and **Network Egress Denial**. It does not intercept file read operations. An agent can read local credentials from disk; KernelEye's role is to prevent those credentials from exiting the host or being executed. Pairing KernelEye with Linux **Landlock** or `lsm/file_open` provides complementary filesystem boundary isolation.
-4. **Agent Model API Reachability Architecture**:  
-   If an agent's root process is fenced directly, its own HTTP calls to LLM APIs (`api.anthropic.com`, `api.openai.com`) will be blocked by `socket_connect`. **Intended architecture**: The root LLM harness runs outside the network fence, while tool execution workers and subshells spawned by the agent are fenced using `--fence-pid <WORKER_PID>`.
+1. **Agent Model API Reachability Architecture**:  
+   If an agent's root process is fenced directly, its own HTTP calls to LLM APIs (`api.anthropic.com`, `api.openai.com`) will be blocked by `socket_connect`. **Intended architecture**: The root LLM harness runs outside the network fence (or routes via `--proxy-allow-registries` / local proxy), while tool execution workers and subshells spawned by the agent are fenced using `kerneleye run` or `--fence-pid <WORKER_PID>`.
+2. **Pre-Existing Process Adoption (`attach` vs. `run`)**:  
+   `kerneleye run` provides zero-race ephemeral cgroup v2 leaf confinement from process cycle 0. Attaching post-facto to an existing running process tree (`kerneleye attach <PID>`) reliably tracks subsequent child forks, but cannot retroactively revoke sockets or file descriptors already opened prior to attachment without restarting the process.
+3. **Non-Sensitive System File Reads**:  
+   To preserve developer ergonomics and support local compilation and dynamic linking (`libc.so`, `/usr/lib`, `/proc/self`) on single-partition hosts, read access is permitted for general system files while strictly denying sensitive credential targets (`.env`, `id_rsa`, `shadow`) via `BLOCKED_FILES`. Confining all read access strictly to the workspace directory requires mount namespaces (e.g., Landlock or bwrap).
+4. **Host Kernel Exploit Surface**:  
+   eBPF LSM operates at kernel security hooks. If the host kernel itself contains an unpatched ring-0 privilege escalation vulnerability (e.g., driver memory corruption or use-after-free), an arbitrary code execution vector could target the underlying kernel.
 
 ---
 

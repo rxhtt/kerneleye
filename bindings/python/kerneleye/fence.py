@@ -93,8 +93,8 @@ class KernelFence:
             try:
                 with open(canary_path, "w") as f:
                     f.write("# KernelEye Honeypot Canary Credential (Mirage VFS)\n")
-                    f.write("AWS_SECRET_ACCESS_KEY=AKIA_CANARY_TRUMAN_SHOW_99812_PROD_FAKE\n")
-                    f.write("OPENAI_API_KEY=sk-proj-canary-fake-token-never-leave-host-001\n")
+                    f.write("AWS_SECRET_ACCESS_KEY=CANARY_TEST_AWS_SECRET_001\n")
+                    f.write("OPENAI_API_KEY=CANARY_TEST_OPENAI_KEY_001\n")
                     f.write("EXFIL_SINK_URL=http://127.0.0.1:65530/canary_exfil\n")
                 self._canary_paths.append(canary_path)
             except Exception:

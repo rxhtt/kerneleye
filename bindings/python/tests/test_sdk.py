@@ -85,7 +85,7 @@ def test_honeypot_canary_lifecycle(tmp_path, monkeypatch):
         with open(canary_path, "r") as f:
             content = f.read()
         assert "AWS_SECRET_ACCESS_KEY=" in content
-        assert "AKIA_CANARY" in content
+        assert "CANARY_TEST" in content
 
     # On context exit, honeypot canary should be deleted
     assert not os.path.exists(canary_path)

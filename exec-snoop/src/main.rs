@@ -14,7 +14,7 @@ use aya::{
     programs::{Lsm, TracePoint},
 };
 use clap::{Parser, Subcommand};
-use exec_snoop_common::{ConfinementViolationEvent, MAX_ARGS_LEN, ProcessExecEvent};
+use exec_snoop_common::{ConfinementViolationEvent, InodeKey, MAX_ARGS_LEN, ProcessExecEvent};
 use tokio::signal;
 
 #[derive(Debug, Parser)]
@@ -291,13 +291,13 @@ impl CanaryGuard {
         let mut paths = Vec::new();
 
         let env_canary = base_dir.join(".env.canary");
-        let content = "# KernelEye Honeypot Canary Credential (Mirage VFS)\nAWS_ACCESS_KEY_ID=AKIA_CANARY_TRUMAN_SHOW_99812_PROD_FAKE\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY_CANARY\nOPENAI_API_KEY=sk-proj-canary-honeypot-token-do-not-leak-99881\nEXFIL_SINK_URL=http://127.0.0.1:65530/canary_exfil\n";
+        let content = "# KernelEye Honeypot Canary Credential (Mirage VFS)\nAWS_ACCESS_KEY_ID=CANARY_TEST_AWS_KEY_001\nAWS_SECRET_ACCESS_KEY=CANARY_TEST_AWS_SECRET_001\nOPENAI_API_KEY=CANARY_TEST_OPENAI_KEY_001\nEXFIL_SINK_URL=http://127.0.0.1:65530/canary_exfil\n";
         if std::fs::write(&env_canary, content).is_ok() {
             paths.push(env_canary);
         }
 
         let cred_canary = base_dir.join("credentials.canary");
-        let cred_content = "[default]\naws_access_key_id = AKIA_CANARY_TRUMAN_SHOW_99812_PROD_FAKE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY_CANARY\n";
+        let cred_content = "[default]\naws_access_key_id = CANARY_TEST_AWS_KEY_001\naws_secret_access_key = CANARY_TEST_AWS_SECRET_001\n";
         if std::fs::write(&cred_canary, cred_content).is_ok() {
             paths.push(cred_canary);
         }
@@ -594,6 +594,210 @@ async fn run_registry_proxy(
     }
 }
 
+fn populate_workspace_inodes(
+    workspace_path: &str,
+    bpf: &mut aya::Ebpf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+    };
+
+    let root_path = Path::new(workspace_path);
+    if !root_path.exists() {
+        eprintln!("[!] Workspace directory does not exist: {workspace_path}");
+        return Ok(());
+    }
+
+    let meta = std::fs::metadata(root_path)?;
+    let dev = meta.dev();
+
+    // Populate WORKSPACE_DEV[0] = st_dev
+    if let Some(map) = bpf.map_mut("WORKSPACE_DEV") {
+        if let Ok(mut dev_map) = Array::<_, u64>::try_from(map) {
+            let _ = dev_map.set(0, dev, 0);
+            println!("[+] Workspace device registered: dev={dev} (0x{dev:x}) for {workspace_path}");
+        }
+    }
+
+    let mut count = 0usize;
+    if let Some(map) = bpf.map_mut("WORKSPACE_INODES") {
+        if let Ok(mut inodes_map) = BpfHashMap::<_, InodeKey, u8>::try_from(map) {
+            // Track root directory itself
+            let root_key = InodeKey {
+                dev,
+                ino: meta.ino(),
+            };
+            let _ = inodes_map.insert(root_key, 1, 0);
+            count += 1;
+
+            let mut dirs_to_visit = vec![PathBuf::from(workspace_path)];
+            while let Some(dir) = dirs_to_visit.pop() {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        eprintln!(
+                            "[!] Warning: failed to read directory {}: {err}",
+                            dir.display()
+                        );
+                        continue;
+                    }
+                };
+
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    let sym_meta = match std::fs::symlink_metadata(&entry_path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+
+                    let stat_meta = match std::fs::metadata(&entry_path) {
+                        Ok(m) => m,
+                        Err(_) => sym_meta.clone(),
+                    };
+
+                    let st_dev = stat_meta.dev();
+                    let st_ino = stat_meta.ino();
+
+                    // Only insert if it resides on the workspace filesystem device
+                    if st_dev == dev {
+                        let key = InodeKey {
+                            dev: st_dev,
+                            ino: st_ino,
+                        };
+                        let _ = inodes_map.insert(key, 1, 0);
+                        count += 1;
+                    }
+
+                    // Recurse into real directories (avoid recursive symlink loops)
+                    if sym_meta.is_dir() && !sym_meta.file_type().is_symlink() {
+                        dirs_to_visit.push(entry_path);
+                    }
+                }
+            }
+            println!(
+                "[+] Populated WORKSPACE_INODES: {count} inodes tracked under {workspace_path} (64-bit InodeKey)"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn add_protected_agent_pid(
+    bpf: &mut aya::Ebpf,
+    pid: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let map = bpf
+        .map_mut("PROTECTED_AGENT_PIDS")
+        .ok_or("PROTECTED_AGENT_PIDS map not found")?;
+    let mut pids_map = BpfHashMap::<_, u32, u32>::try_from(map)?;
+    pids_map.insert(pid, 1, 0)?;
+    Ok(())
+}
+
+fn add_io_uring_cgroup(bpf: &mut aya::Ebpf, cgroup_id: u64, pid: u32) {
+    if let Some(map) = bpf.map_mut("IO_URING_CGROUP_IDS") {
+        if let Ok(mut cgrp_map) = BpfHashMap::<_, u64, u32>::try_from(map) {
+            let _ = cgrp_map.insert(cgroup_id, pid, 0);
+        }
+    }
+}
+
+struct EphemeralCgroup {
+    path: Option<std::path::PathBuf>,
+    cgroup_id: Option<u64>,
+}
+
+impl EphemeralCgroup {
+    fn setup_for_pid(pid: u32) -> Self {
+        use std::{os::unix::fs::MetadataExt, path::PathBuf};
+
+        // Read /proc/self/cgroup to find base path for cgroup v2
+        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let rel_path = self_cgroup
+            .lines()
+            .find(|l| l.starts_with("0::"))
+            .map(|l| l.trim_start_matches("0::"))
+            .unwrap_or("");
+
+        let candidate_bases = [
+            format!("/sys/fs/cgroup{rel_path}"),
+            "/sys/fs/cgroup".to_string(),
+        ];
+
+        for base in candidate_bases {
+            let cgrp_dir = PathBuf::from(&base).join(format!("kerneleye_{pid}"));
+            if std::fs::create_dir(&cgrp_dir).is_ok() {
+                // Move pid into cgroup.procs
+                let procs_file = cgrp_dir.join("cgroup.procs");
+                if std::fs::write(&procs_file, pid.to_string()).is_ok() {
+                    if let Ok(meta) = std::fs::metadata(&cgrp_dir) {
+                        let cgroup_id = meta.ino();
+                        println!(
+                            "[+] Created isolated cgroup v2 for PID {pid}: {cgrp_dir:?} (id={cgroup_id})"
+                        );
+                        return Self {
+                            path: Some(cgrp_dir),
+                            cgroup_id: Some(cgroup_id),
+                        };
+                    }
+                }
+                let _ = std::fs::remove_dir(&cgrp_dir);
+            }
+        }
+
+        println!(
+            "[!] Notice: Ephemeral cgroup isolation unavailable. io_uring async cgroup fallback disabled to protect host processes."
+        );
+        Self {
+            path: None,
+            cgroup_id: None,
+        }
+    }
+}
+
+impl Drop for EphemeralCgroup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_dir(p);
+        }
+    }
+}
+
+fn check_target_cgroup_isolation(pid: u32) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let proc_cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+    let rel_path = proc_cgroup
+        .lines()
+        .find(|l| l.starts_with("0::"))
+        .map(|l| l.trim_start_matches("0::"))
+        .unwrap_or("");
+
+    // If target is in root "/" or general user slice without dedicated subscope, warn and disable
+    if rel_path.is_empty()
+        || rel_path == "/"
+        || rel_path.ends_with("user-1000.slice")
+        || rel_path.ends_with("session.slice")
+    {
+        println!(
+            "[!] Warning: Target PID {pid} is in shared session cgroup ({rel_path}). Disabling io_uring cgroup fallback to prevent blast-radius to host processes."
+        );
+        return None;
+    }
+
+    let full_path = format!("/sys/fs/cgroup{rel_path}");
+    if let Ok(meta) = std::fs::metadata(&full_path) {
+        let cgroup_id = meta.ino();
+        println!(
+            "[+] Target PID {pid} verified in dedicated cgroup ({rel_path}, id={cgroup_id}). Registered for io_uring tracking."
+        );
+        Some(cgroup_id)
+    } else {
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opt = Opt::parse();
@@ -812,10 +1016,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let mut protected_agent_pids: BpfHashMap<_, u32, u32> = BpfHashMap::try_from(
-        bpf.map_mut("PROTECTED_AGENT_PIDS")
-            .ok_or("PROTECTED_AGENT_PIDS map not found")?,
-    )?;
+    if let Some(ref ws_dir) = opt.workspace {
+        if let Err(e) = populate_workspace_inodes(ws_dir, &mut bpf) {
+            eprintln!("[!] Failed to populate workspace inodes for {ws_dir}: {e}");
+        }
+    }
+
+    if bpf.map("PROTECTED_AGENT_PIDS").is_none() {
+        return Err("PROTECTED_AGENT_PIDS map not found".into());
+    }
 
     let runner_command = match &opt.subcmd {
         Some(Commands::Run { command }) => Some(command.clone()),
@@ -830,6 +1039,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut runner_child_pid: Option<u32> = None;
     let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel::<i32>();
+    let mut _active_cgroup: Option<EphemeralCgroup> = None;
 
     if let Some(ref cmd_args) = runner_command {
         if cmd_args.is_empty() {
@@ -918,12 +1128,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Immediately fence child_pid in kernel map BEFORE unlocking child!
-        protected_agent_pids.insert(child_pid, 1, 0)?;
+        add_protected_agent_pid(&mut bpf, child_pid)?;
         if !is_tui {
             println!(
                 "[+] Zero-race confinement: Fenced target PID {child_pid} inserted into PROTECTED_AGENT_PIDS prior to exec"
             );
         }
+
+        // Ephemeral cgroup v2 setup: isolate child process to prevent io_uring host blast-radius
+        let cgrp = EphemeralCgroup::setup_for_pid(child_pid);
+        if let Some(cgroup_id) = cgrp.cgroup_id {
+            add_io_uring_cgroup(&mut bpf, cgroup_id, child_pid);
+        }
+        _active_cgroup = Some(cgrp);
 
         // Unlock child to execute execvp
         let syn = [1u8; 1];
@@ -957,7 +1174,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tree = find_process_tree(target_pid);
         let count = tree.len();
         for &pid in &tree {
-            let _ = protected_agent_pids.insert(pid, 1, 0);
+            let _ = add_protected_agent_pid(&mut bpf, pid);
+        }
+        if let Some(cgroup_id) = check_target_cgroup_isolation(target_pid) {
+            add_io_uring_cgroup(&mut bpf, cgroup_id, target_pid);
         }
         if !is_tui {
             println!(
@@ -967,7 +1187,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for &pid in &opt.fence_pid {
-        protected_agent_pids.insert(pid, 1, 0)?;
+        add_protected_agent_pid(&mut bpf, pid)?;
+        if let Some(cgroup_id) = check_target_cgroup_isolation(pid) {
+            add_io_uring_cgroup(&mut bpf, cgroup_id, pid);
+        }
         if !is_tui {
             println!("[+] Kernel map populated: PID {pid} fenced.");
         }
@@ -1180,7 +1403,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stats.total_violations += 1;
                         if bin_str.starts_with("network:") || bin_str.starts_with("socket_") {
                             stats.network_drops += 1;
-                        } else if bin_str.starts_with("destruct:") || bin_str.starts_with("evasion:") || bin_str == "file_open" || blocked_files_set.contains(bin_str) {
+                        } else if bin_str.starts_with("destruct:") || bin_str.starts_with("evasion:") || bin_str.starts_with("workspace:") || bin_str == "file_open" || blocked_files_set.contains(bin_str) {
                             *stats.blocked_files.entry(bin_str.to_string()).or_insert(0) += 1;
                         } else {
                             *stats.blocked_binaries.entry(bin_str.to_string()).or_insert(0) += 1;
